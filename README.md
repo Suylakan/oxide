@@ -66,7 +66,10 @@ Tam liste tarayıcıdaki `oxide://shortcuts` sayfasındadır.
 
 Ayarlar, geçmiş, yer imleri ve oturum `%LOCALAPPDATA%\oxide` klasöründe JSON dosyaları olarak tutulur.
 
-- **Kayıtlı şifreler gerçek anlamda şifrelenmez.** `passwords.json` içinde yalnızca karıştırılmış olarak durur; dosyaya erişebilen biri şifreleri geri çözebilir. Önemli hesaplar için ayrı bir şifre yöneticisi kullanın.
+- **Kayıtlı şifreler Windows hesabınıza bağlı olarak şifrelenir (DPAPI).** `passwords.json` başka bir bilgisayara ya da Windows hesabına kopyalanırsa şifreler çözülemez. Site ve kullanıcı adları ise bu dosyada açık durur.
+  - Ana parola yoktur: sizin Windows hesabınızla çalışan her program şifreleri çözebilir. Önemli hesaplar için ayrı bir şifre yöneticisi kullanın.
+  - Windows'u yeniden kurarsanız ya da bilgisayar değiştirirseniz kayıtlı şifreler açılamaz; öncesinde `oxide://passwords` sayfasından kopyalayın.
+  - Eski sürümlerin zayıf biçimdeki kayıtları (`ox1:`) okunmaya devam eder ve kasadaki ilk değişiklikte yeni biçime (`ox2:`) geçer. O zamana kadar dosyaya erişebilen biri bu kayıtları çözebilir.
 - **"VPN" özelliği tam bir VPN değildir.** Yalnızca tarayıcı trafiğini bir vekil sunucudan geçirir. Kendi sunucunuzu girmezseniz ProxyScrape listesindeki herkese açık sunucular kullanılır; bunları kimin işlettiği bilinmez. Hassas işlemlerde kendi sunucunuzu kullanın.
 
 ## Proje yapısı

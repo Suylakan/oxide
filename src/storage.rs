@@ -178,13 +178,14 @@ pub struct PasswordEntry {
     pub updated_at: u64,
 }
 
+/// A vault record as it is on disk; `secret` is the encrypted password.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct StoredPasswordEntry {
-    id: u64,
-    host: String,
-    username: String,
-    secret: String,
-    updated_at: u64,
+pub struct StoredPasswordEntry {
+    pub id: u64,
+    pub host: String,
+    pub username: String,
+    pub secret: String,
+    pub updated_at: u64,
 }
 
 pub struct Store {
@@ -196,6 +197,11 @@ pub struct Store {
     /// bookmark url -> folder name (bookmarks absent here are in the root).
     pub bookmark_folders: BTreeMap<String, String>,
     pub passwords: Vec<PasswordEntry>,
+    /// Records that could not be decrypted (e.g. copied from another Windows account).
+    /// Written back as they are until the user deletes them.
+    pub locked_passwords: Vec<StoredPasswordEntry>,
+    /// `passwords.json` exists but could not be read or parsed.
+    vault_unreadable: bool,
 }
 
 pub fn data_dir() -> PathBuf {
@@ -323,22 +329,28 @@ impl Store {
         let settings: Settings = read_json(dir.join("settings.json")).unwrap_or_default();
         let bookmark_folders: BTreeMap<String, String> =
             read_json(dir.join("bookmark_folders.json")).unwrap_or_default();
-        let vault_key = derive_vault_key(&dir);
-        let stored_pws: Vec<StoredPasswordEntry> =
-            read_json(dir.join("passwords.json")).unwrap_or_default();
-        let passwords: Vec<PasswordEntry> = stored_pws
-            .into_iter()
-            .filter_map(|sp| {
-                let password = decode_secret(&sp.secret, &vault_key)?;
-                Some(PasswordEntry {
+        let (stored_pws, vault_unreadable) = match fs::read(dir.join("passwords.json")) {
+            Ok(raw) => match serde_json::from_slice::<Vec<StoredPasswordEntry>>(&raw) {
+                Ok(stored) => (stored, false),
+                Err(_) => (Vec::new(), true),
+            },
+            Err(e) => (Vec::new(), e.kind() != std::io::ErrorKind::NotFound),
+        };
+        let legacy_key = derive_legacy_vault_key(&dir);
+        let mut passwords = Vec::new();
+        let mut locked_passwords = Vec::new();
+        for sp in stored_pws {
+            match decode_secret(&sp.secret, &legacy_key) {
+                Some(password) => passwords.push(PasswordEntry {
                     id: sp.id,
                     host: sp.host,
                     username: sp.username,
                     password,
                     updated_at: sp.updated_at,
-                })
-            })
-            .collect();
+                }),
+                None => locked_passwords.push(sp),
+            }
+        }
 
         Self {
             dir,
@@ -348,6 +360,8 @@ impl Store {
             settings,
             bookmark_folders,
             passwords,
+            locked_passwords,
+            vault_unreadable,
         }
     }
 
@@ -916,22 +930,54 @@ impl Store {
         write_json(self.dir.join("session.json"), session);
     }
 
-    pub fn save_passwords(&self) {
-        let key = derive_vault_key(&self.dir);
-        let stored: Vec<StoredPasswordEntry> = self
-            .passwords
+    /// Writes the vault and, only if that worked, makes it the in-memory state. Every
+    /// record is re-encrypted, which moves legacy `ox1:` records to `ox2:`; locked records
+    /// are written back untouched. On failure both memory and file stay as they were.
+    fn commit_vault(
+        &mut self,
+        passwords: Vec<PasswordEntry>,
+        locked: Vec<StoredPasswordEntry>,
+    ) -> bool {
+        let Some(mut stored) = passwords
             .iter()
-            .map(|p| StoredPasswordEntry {
-                id: p.id,
-                host: p.host.clone(),
-                username: p.username.clone(),
-                secret: encode_secret(&p.password, &key),
-                updated_at: p.updated_at,
+            .map(|p| {
+                Some(StoredPasswordEntry {
+                    id: p.id,
+                    host: p.host.clone(),
+                    username: p.username.clone(),
+                    secret: encode_secret(&p.password)?,
+                    updated_at: p.updated_at,
+                })
             })
-            .collect();
-        write_json(self.dir.join("passwords.json"), &stored);
+            .collect::<Option<Vec<_>>>()
+        else {
+            return false;
+        };
+        stored.extend(locked.iter().cloned());
+        let Ok(json) = serde_json::to_string_pretty(&stored) else {
+            return false;
+        };
+
+        let path = self.dir.join("passwords.json");
+        if self.vault_unreadable {
+            // We could not read what is in there, so keep it instead of overwriting it.
+            let aside = self.dir.join(format!("passwords.unreadable-{}.json", now_unix()));
+            if fs::rename(&path, aside).is_err() {
+                return false;
+            }
+            self.vault_unreadable = false;
+        }
+        let tmp = self.dir.join("passwords.json.tmp");
+        if fs::write(&tmp, json).and_then(|_| fs::rename(&tmp, &path)).is_err() {
+            let _ = fs::remove_file(&tmp);
+            return false;
+        }
+        self.passwords = passwords;
+        self.locked_passwords = locked;
+        true
     }
 
+    /// Returns the record id, or 0 if the input is incomplete or could not be saved.
     pub fn save_password(&mut self, host: &str, username: &str, password: &str) -> u64 {
         let norm_host = normalize_host(host);
         let user = username.trim().to_string();
@@ -939,37 +985,40 @@ impl Store {
             return 0;
         }
         let now = now_unix();
-        if let Some(existing) = self
-            .passwords
+        let mut passwords = self.passwords.clone();
+        let id = if let Some(existing) = passwords
             .iter_mut()
             .find(|p| p.host == norm_host && p.username.eq_ignore_ascii_case(&user))
         {
             existing.password = password.to_string();
             existing.updated_at = now;
-            let id = existing.id;
-            self.save_passwords();
-            return id;
-        }
-        let next_id = self.passwords.iter().map(|p| p.id).max().unwrap_or(0) + 1;
-        self.passwords.insert(
-            0,
-            PasswordEntry {
-                id: next_id,
-                host: norm_host,
-                username: user,
-                password: password.to_string(),
-                updated_at: now,
-            },
-        );
-        self.save_passwords();
-        next_id
+            existing.id
+        } else {
+            let used = passwords.iter().map(|p| p.id);
+            let locked = self.locked_passwords.iter().map(|p| p.id);
+            let next_id = used.chain(locked).max().unwrap_or(0) + 1;
+            passwords.insert(
+                0,
+                PasswordEntry {
+                    id: next_id,
+                    host: norm_host,
+                    username: user,
+                    password: password.to_string(),
+                    updated_at: now,
+                },
+            );
+            next_id
+        };
+        if self.commit_vault(passwords, self.locked_passwords.clone()) { id } else { 0 }
     }
 
     pub fn delete_password(&mut self, id: u64) {
-        let before = self.passwords.len();
-        self.passwords.retain(|p| p.id != id);
-        if self.passwords.len() != before {
-            self.save_passwords();
+        let mut passwords = self.passwords.clone();
+        let mut locked = self.locked_passwords.clone();
+        passwords.retain(|p| p.id != id);
+        locked.retain(|p| p.id != id);
+        if passwords.len() != self.passwords.len() || locked.len() != self.locked_passwords.len() {
+            self.commit_vault(passwords, locked);
         }
     }
 
@@ -991,7 +1040,47 @@ impl Store {
     }
 }
 
-fn derive_vault_key(dir: &std::path::Path) -> Vec<u8> {
+const SECRET_PREFIX: &str = "ox2:";
+const LEGACY_SECRET_PREFIX: &str = "ox1:";
+
+/// Encrypts with Windows DPAPI in the current user's scope. `None` if Windows refuses.
+fn encode_secret(plain: &str) -> Option<String> {
+    let blob = dpapi(plain.as_bytes(), true)?;
+    let mut out = String::with_capacity(SECRET_PREFIX.len() + blob.len() * 2);
+    out.push_str(SECRET_PREFIX);
+    for b in blob {
+        out.push_str(&format!("{b:02x}"));
+    }
+    Some(out)
+}
+
+/// Reads both the DPAPI format and the legacy one. Empty results count as failures:
+/// the vault never stores empty passwords.
+fn decode_secret(encoded: &str, legacy_key: &[u8]) -> Option<String> {
+    let bytes = if let Some(hex) = encoded.strip_prefix(SECRET_PREFIX) {
+        dpapi(&decode_hex(hex)?, false)?
+    } else {
+        let hex = encoded.strip_prefix(LEGACY_SECRET_PREFIX)?;
+        decode_hex(hex)?
+            .iter()
+            .enumerate()
+            .map(|(idx, b)| b ^ legacy_key[idx % legacy_key.len()] ^ (idx as u8).wrapping_mul(31))
+            .collect()
+    };
+    String::from_utf8(bytes).ok().filter(|p| !p.is_empty())
+}
+
+fn decode_hex(hex: &str) -> Option<Vec<u8>> {
+    let digits: Vec<u8> = hex
+        .chars()
+        .map(|c| c.to_digit(16).map(|d| d as u8))
+        .collect::<Option<_>>()?;
+    (digits.len() % 2 == 0).then(|| digits.chunks(2).map(|p| p[0] << 4 | p[1]).collect())
+}
+
+/// Key of the legacy `ox1:` format, derived only from the profile path. It protects
+/// nothing; kept solely to read old records until they are rewritten as `ox2:`.
+fn derive_legacy_vault_key(dir: &std::path::Path) -> Vec<u8> {
     let seed = format!("oxide-vault-v1:{}", dir.to_string_lossy());
     let mut state: u64 = 0xcbf29ce484222325;
     let mut out = Vec::with_capacity(32);
@@ -1006,29 +1095,36 @@ fn derive_vault_key(dir: &std::path::Path) -> Vec<u8> {
     out
 }
 
-fn encode_secret(plain: &str, key: &[u8]) -> String {
-    let mut out = String::with_capacity(plain.len() * 2 + 4);
-    out.push_str("ox1:");
-    for (idx, b) in plain.as_bytes().iter().enumerate() {
-        let k = key[idx % key.len()] ^ ((idx as u8).wrapping_mul(31));
-        let enc = b ^ k;
-        out.push_str(&format!("{enc:02x}"));
-    }
-    out
-}
+/// Runs `input` through CryptProtectData (`protect`) or CryptUnprotectData.
+fn dpapi(input: &[u8], protect: bool) -> Option<Vec<u8>> {
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::Security::Cryptography::{
+        CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
+    };
+    use windows::core::PCWSTR;
 
-fn decode_secret(encoded: &str, key: &[u8]) -> Option<String> {
-    let hex = encoded.strip_prefix("ox1:")?;
-    if hex.len() % 2 != 0 {
-        return None;
+    let data_in = CRYPT_INTEGER_BLOB {
+        cbData: u32::try_from(input.len()).ok()?,
+        pbData: input.as_ptr() as *mut u8,
+    };
+    let mut data_out = CRYPT_INTEGER_BLOB::default();
+    let flags = CRYPTPROTECT_UI_FORBIDDEN;
+    // SAFETY: `data_in` borrows `input`, which outlives the calls and is only read.
+    // On success `data_out` is a LocalAlloc buffer of `cbData` bytes that we must free.
+    unsafe {
+        if protect {
+            CryptProtectData(&data_in, PCWSTR::null(), None, None, None, flags, &mut data_out)
+        } else {
+            CryptUnprotectData(&data_in, None, None, None, None, flags, &mut data_out)
+        }
+        .ok()?;
+        if data_out.pbData.is_null() {
+            return None;
+        }
+        let out = std::slice::from_raw_parts(data_out.pbData, data_out.cbData as usize).to_vec();
+        let _ = LocalFree(Some(HLOCAL(data_out.pbData as _)));
+        Some(out)
     }
-    let mut bytes = Vec::with_capacity(hex.len() / 2);
-    for idx in 0..(hex.len() / 2) {
-        let byte = u8::from_str_radix(&hex[idx * 2..idx * 2 + 2], 16).ok()?;
-        let k = key[idx % key.len()] ^ ((idx as u8).wrapping_mul(31));
-        bytes.push(byte ^ k);
-    }
-    String::from_utf8(bytes).ok()
 }
 
 fn read_json<T: for<'de> Deserialize<'de>>(path: PathBuf) -> Option<T> {
@@ -1302,7 +1398,7 @@ mod tests {
     }
 
     #[test]
-    fn test_password_vault_obfuscation_and_lookup() {
+    fn test_password_vault_encryption_and_lookup() {
         let dir = temp_store_dir();
         {
             let mut st = Store::load_from(dir.clone());
@@ -1310,7 +1406,8 @@ mod tests {
             assert!(id > 0);
             let raw_file = fs::read_to_string(dir.join("passwords.json")).unwrap();
             assert!(!raw_file.contains("S3cret!Pass#99"), "password must not be stored in plaintext");
-            assert!(raw_file.contains("ox1:"));
+            assert!(raw_file.contains("ox2:"));
+            assert!(!raw_file.contains("ox1:"));
         }
         let mut reloaded = Store::load_from(dir.clone());
         let matches = reloaded.passwords_for_host("gist.github.com");
@@ -1325,6 +1422,153 @@ mod tests {
         assert!(!unit.is_empty());
         assert_eq!(unit[0].kind, "calc");
         assert_eq!(unit[0].title, "= 62.1371 mi");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Writes a secret the way versions before `ox2:` did.
+    fn encode_legacy(plain: &str, dir: &std::path::Path) -> String {
+        let key = derive_legacy_vault_key(dir);
+        let mut out = String::from("ox1:");
+        for (idx, b) in plain.bytes().enumerate() {
+            out.push_str(&format!("{:02x}", b ^ key[idx % 32] ^ (idx as u8).wrapping_mul(31)));
+        }
+        out
+    }
+
+    fn write_vault(dir: &std::path::Path, records: &[(u64, &str, &str)]) -> String {
+        let stored: Vec<StoredPasswordEntry> = records
+            .iter()
+            .map(|(id, host, secret)| StoredPasswordEntry {
+                id: *id,
+                host: host.to_string(),
+                username: "harun".into(),
+                secret: secret.to_string(),
+                updated_at: 1_700_000_000,
+            })
+            .collect();
+        write_json(dir.join("passwords.json"), &stored);
+        read_vault(dir)
+    }
+
+    fn read_vault(dir: &std::path::Path) -> String {
+        fs::read_to_string(dir.join("passwords.json")).unwrap()
+    }
+
+    #[test]
+    fn test_secret_encryption_roundtrip_and_tampering() {
+        let plain = "Şifre \"çok\" gizli 🔑";
+        let secret = encode_secret(plain).unwrap();
+        assert!(secret.starts_with("ox2:"));
+        assert_eq!(decode_secret(&secret, &[0; 32]).as_deref(), Some(plain));
+        assert_ne!(encode_secret(plain).unwrap(), secret, "same password must not repeat on disk");
+
+        let last = if secret.ends_with('0') { '1' } else { '0' };
+        let tampered = format!("{}{last}", &secret[..secret.len() - 1]);
+        assert_eq!(decode_secret(&tampered, &[0; 32]), None);
+    }
+
+    #[test]
+    fn test_legacy_format_is_still_readable() {
+        // Computed outside this code base, so a change to the legacy key would show up here.
+        let key = derive_legacy_vault_key(std::path::Path::new(r"C:\oxide-test\profile"));
+        assert_eq!(
+            decode_secret("ox1:a985703ced82fa81fcf25ddec1", &key).as_deref(),
+            Some("Eski-Şifre#1")
+        );
+    }
+
+    #[test]
+    fn test_legacy_records_migrate_on_first_save() {
+        let dir = temp_store_dir();
+        let (old_a, old_b) = (encode_legacy("Eski-Şifre#1", &dir), encode_legacy("ikinci&Parola", &dir));
+        let before = write_vault(&dir, &[(1, "a.example", &old_a), (2, "b.example", &old_b)]);
+
+        let mut store = Store::load_from(dir.clone());
+        assert_eq!(store.passwords_for_host("a.example")[0].password, "Eski-Şifre#1");
+        assert_eq!(read_vault(&dir), before, "loading must not touch the file");
+
+        assert_eq!(store.save_password("c.example", "harun", "Yeni*Parola3"), 3);
+        let raw = read_vault(&dir);
+        assert!(!raw.contains("ox1:"));
+        assert_eq!(raw.matches("ox2:").count(), 3);
+        for plain in ["Eski-Şifre#1", "ikinci&Parola", "Yeni*Parola3"] {
+            let hex: String = plain.bytes().map(|b| format!("{b:02x}")).collect();
+            assert!(!raw.contains(plain) && !raw.contains(&hex), "plaintext on disk");
+            assert!(!raw.contains(&encode_legacy(plain, &dir)[4..]), "legacy ciphertext on disk");
+        }
+
+        let reloaded = Store::load_from(dir.clone());
+        assert!(reloaded.locked_passwords.is_empty());
+        for (host, plain) in
+            [("a.example", "Eski-Şifre#1"), ("b.example", "ikinci&Parola"), ("c.example", "Yeni*Parola3")]
+        {
+            assert_eq!(reloaded.passwords_for_host(host)[0].password, plain);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_undecodable_records_survive_until_deleted() {
+        let dir = temp_store_dir();
+        let bad = ["ox2:00112233", "ox1:abc", "ox1:aé1", "ox1:", "ox9:ff", ""];
+        let records: Vec<(u64, &str, &str)> =
+            bad.iter().enumerate().map(|(i, s)| (i as u64 + 1, "bad.example", *s)).collect();
+        write_vault(&dir, &records);
+
+        let mut store = Store::load_from(dir.clone());
+        assert!(store.passwords.is_empty(), "must not surface as empty passwords");
+        assert_eq!(store.locked_passwords.len(), bad.len());
+
+        // Same site and user as the locked records: a new record, not an overwrite.
+        assert_eq!(store.save_password("bad.example", "harun", "Yeni*Parola3"), 7);
+        store.delete_password(1);
+
+        let reloaded = Store::load_from(dir.clone());
+        let kept: Vec<&str> = reloaded.locked_passwords.iter().map(|p| p.secret.as_str()).collect();
+        assert_eq!(kept, bad[1..]);
+        assert_eq!(reloaded.passwords.len(), 1);
+        assert_eq!(reloaded.passwords[0].password, "Yeni*Parola3");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_unparsable_vault_file_is_set_aside() {
+        let dir = temp_store_dir();
+        let broken = r#"[{"id": 1, "host": "a.example", "secr"#;
+        fs::write(dir.join("passwords.json"), broken).unwrap();
+
+        let mut store = Store::load_from(dir.clone());
+        assert_eq!(read_vault(&dir), broken);
+        assert!(store.save_password("c.example", "harun", "Yeni*Parola3") > 0);
+        assert!(store.save_password("d.example", "harun", "Yeni*Parola4") > 0);
+
+        let aside: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("passwords.unreadable-"))
+            .map(|e| fs::read_to_string(e.path()).unwrap())
+            .collect();
+        assert_eq!(aside, [broken]);
+        assert_eq!(Store::load_from(dir.clone()).passwords.len(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_failed_vault_write_changes_nothing() {
+        let dir = temp_store_dir();
+        let mut store = Store::load_from(dir.clone());
+        let id = store.save_password("a.example", "harun", "Parola*1");
+        let before = read_vault(&dir);
+
+        // A directory in the temp file's place makes the write fail.
+        fs::create_dir(dir.join("passwords.json.tmp")).unwrap();
+        assert_eq!(store.save_password("a.example", "harun", "Parola*2"), 0);
+        assert_eq!(store.save_password("b.example", "harun", "Parola*3"), 0);
+        store.delete_password(id);
+
+        assert_eq!(read_vault(&dir), before);
+        assert_eq!(store.passwords.len(), 1);
+        assert_eq!(store.passwords[0].password, "Parola*1");
         let _ = fs::remove_dir_all(&dir);
     }
 }

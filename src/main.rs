@@ -1129,7 +1129,7 @@ fn render_internal_page(ctx: &InternalPageCtx, uri: &str) -> String {
     } else if lower.contains("/discover") || lower.ends_with("discover") || lower.contains("/gx-corner") || lower.ends_with("gx-corner") {
         pages::render_gx_corner(&theme)
     } else if lower.contains("/passwords") || lower.ends_with("passwords") {
-        pages::render_passwords(&st.passwords, &theme)
+        pages::render_passwords(&st.passwords, &st.locked_passwords, &theme)
     } else {
         pages::render_home(&st.bookmarks, &st.settings.search_engine, &theme)
     }

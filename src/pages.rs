@@ -1,6 +1,8 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::storage::{Bookmark, DownloadEntry, HistoryEntry, PasswordEntry, Settings};
+use crate::storage::{
+    Bookmark, DownloadEntry, HistoryEntry, PasswordEntry, Settings, StoredPasswordEntry,
+};
 use crate::vpn::VpnStatusDto;
 
 fn escape_html(s: &str) -> String {
@@ -2767,12 +2769,16 @@ pub fn render_gx_corner(theme: &str) -> String {
 }
 
 
-pub fn render_passwords(entries: &[PasswordEntry], theme: &str) -> String {
+pub fn render_passwords(
+    entries: &[PasswordEntry],
+    locked: &[StoredPasswordEntry],
+    theme: &str,
+) -> String {
     let theme_attr = normalize_theme(theme);
     let header = render_header("Şifre Kasası", "passwords");
 
     let mut rows = String::new();
-    if entries.is_empty() {
+    if entries.is_empty() && locked.is_empty() {
         rows.push_str(
             r#"<div class="empty">Henüz kayıtlı şifre yok. Yukarıdaki formdan veya adres çubuğundaki 🔑 simgesinden şifre ekleyebilirsin.</div>"#,
         );
@@ -2798,6 +2804,22 @@ pub fn render_passwords(entries: &[PasswordEntry], theme: &str) -> String {
                   </div>"#
             ));
         }
+    }
+    for e in locked {
+        let host = escape_html(&e.host);
+        let user = escape_html(&e.username);
+        let id = e.id;
+        rows.push_str(&format!(
+            r#"<div class="item" data-search="{host} {user}">
+                <div class="item-main">
+                  <div class="item-title">⚠️ {host}</div>
+                  <div class="item-url">{user} · Bu Windows hesabıyla çözülemedi; sen silene kadar dosyada korunur.</div>
+                </div>
+                <div class="item-meta">
+                  <button class="btn-ghost danger btn-pw-del" type="button" data-id="{id}">Sil</button>
+                </div>
+              </div>"#
+        ));
     }
 
     format!(
@@ -2828,7 +2850,7 @@ pub fn render_passwords(entries: &[PasswordEntry], theme: &str) -> String {
 <body>
   <div class="container">
     {header}
-    <div class="vault-note">🔒 Şifreler yerel profil dizininde maskelenmiş biçimde saklanır ve hiçbir sunucuya gönderilmez. Kayıtlı sitelerde adres çubuğundaki <strong>🔑</strong> simgesiyle tek tıkla doldurabilirsin.</div>
+    <div class="vault-note">🔒 Şifreler Windows hesabına bağlı olarak (DPAPI) şifrelenir ve hiçbir sunucuya gönderilmez. Eski sürümden kalan kayıtlar, kasadaki ilk değişiklikte bu biçime geçer. Kayıtlı sitelerde adres çubuğundaki <strong>🔑</strong> simgesiyle tek tıkla doldurabilirsin.</div>
     <form class="add-form" id="add-pw-form">
       <input type="text" id="pw-host" placeholder="Site (ör. github.com)" required />
       <input type="text" id="pw-user" placeholder="Kullanıcı adı veya e-posta" required />
@@ -3097,10 +3119,20 @@ mod tests {
             password: "p@ss\"word".into(),
             updated_at: 1_700_000_000,
         }];
-        let html = render_passwords(&entries, "dark");
+        let locked = vec![StoredPasswordEntry {
+            id: 7,
+            host: "locked.example".into(),
+            username: "eski<b>".into(),
+            secret: "ox2:gizli".into(),
+            updated_at: 1_700_000_000,
+        }];
+        let html = render_passwords(&entries, &locked, "dark");
         assert!(html.contains("Şifre Kasası"));
         assert!(html.contains("github.com"));
         assert!(!html.contains("harun<script>"));
         assert!(!html.contains(r#"href="oxide://"#));
+        assert!(html.contains("locked.example") && html.contains(r#"data-id="7""#));
+        assert!(!html.contains("eski<b>"));
+        assert!(!html.contains("ox2:gizli"));
     }
 }
